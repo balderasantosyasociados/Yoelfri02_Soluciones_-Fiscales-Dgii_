@@ -5,7 +5,6 @@ import re
 import sqlite3
 import urllib.request
 import xml.etree.ElementTree as ET
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,7 +16,7 @@ import streamlit as st
 from docx import Document
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageOps
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
@@ -30,6 +29,34 @@ except ImportError:
 
 
 # ==============================================================================
+# UTILIDADES SEGURAS (CERO ERRORES CON NaN / VALORES NULOS)
+# ==============================================================================
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_str(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    return str(val).strip()
+
+
+# ==============================================================================
 # 1. VALIDADORES OFICIALES DGII (RNC MÓDULO 11, CÉDULA LUHN, NCF / e-CF)
 # ==============================================================================
 NCF_TIPOS_B = {"01", "02", "03", "04", "11", "12", "13", "14", "15", "16", "17"}
@@ -37,7 +64,7 @@ ECF_TIPOS_E = {"31", "32", "33", "34", "41", "43", "44", "45", "46", "47"}
 
 
 def limpiar_digitos(valor: str) -> str:
-    return re.sub(r"\D", "", str(valor or ""))
+    return re.sub(r"\D", "", _safe_str(valor))
 
 
 def calcular_digito_rnc(base8: str) -> str:
@@ -82,13 +109,14 @@ def detectar_tipo_identificacion(doc: str) -> Tuple[str, str, bool]:
         return limpio, "1", validar_rnc(limpio)
     if len(limpio) == 11:
         return limpio, "2", validar_cedula(limpio)
-    if str(doc or "").strip():
-        return str(doc).strip().upper(), "3", True
+    texto = _safe_str(doc)
+    if texto:
+        return texto.upper(), "3", True
     return "", "", False
 
 
 def validar_ncf(ncf: str) -> Tuple[bool, str]:
-    ncf = re.sub(r"\s+", "", str(ncf or "").upper())
+    ncf = re.sub(r"\s+", "", _safe_str(ncf).upper())
     if re.match(r"^B\d{10}$", ncf):
         tipo = ncf[1:3]
         return (tipo in NCF_TIPOS_B), f"NCF-B{tipo}"
@@ -99,9 +127,9 @@ def validar_ncf(ncf: str) -> Tuple[bool, str]:
 
 
 def normalizar_fecha_yyyymmdd(fecha_str: Optional[str], default_periodo: str = "") -> str:
-    if not fecha_str:
+    s = _safe_str(fecha_str)
+    if not s:
         return f"{default_periodo}15" if len(default_periodo) == 6 else datetime.now().strftime("%Y%m%d")
-    s = str(fecha_str).strip()
     if re.match(r"^\d{8}$", s):
         return s
     for fmt in ["%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%y", "%Y-%m-%dT%H:%M:%S"]:
@@ -148,32 +176,29 @@ def cargar_reglas_fiscales() -> Dict[str, Any]:
 
 
 def fmt_num(val: Any) -> str:
-    try:
-        return f"{round(float(val or 0.0), 2):.2f}"
-    except (TypeError, ValueError):
-        return "0.00"
+    return f"{round(_safe_float(val), 2):.2f}"
 
 
 def auditar_registro_606(reg: Dict[str, Any], periodo: str) -> List[str]:
     errores = []
-    doc_limpio, _, doc_valido = detectar_tipo_identificacion(reg.get("rnc_cedula", ""))
+    doc_limpio, _, doc_valido = detectar_tipo_identificacion(_safe_str(reg.get("rnc_cedula")))
     if not doc_limpio or not doc_valido:
         errores.append(f"RNC/Cédula inválido: {reg.get('rnc_cedula')}")
-    ncf_ok, _ = validar_ncf(reg.get("ncf", ""))
+    ncf_ok, _ = validar_ncf(_safe_str(reg.get("ncf")))
     if not ncf_ok:
         errores.append(f"NCF/e-CF inválido: {reg.get('ncf')}")
     fecha = normalizar_fecha_yyyymmdd(reg.get("fecha_comprobante"), periodo)
-    if not fecha.startswith(periodo):
+    if len(periodo) == 6 and not fecha.startswith(periodo):
         errores.append(f"Fecha {fecha} fuera de {periodo}")
-    serv = float(reg.get("monto_servicios") or 0)
-    bienes = float(reg.get("monto_bienes") or 0)
-    total = float(reg.get("total_facturado") or (serv + bienes))
+    serv = _safe_float(reg.get("monto_servicios"))
+    bienes = _safe_float(reg.get("monto_bienes"))
+    total = _safe_float(reg.get("total_facturado"), serv + bienes)
     if abs((serv + bienes) - total) > 0.05:
         errores.append("Servicios + Bienes != Total")
-    itbis = float(reg.get("itbis_facturado") or 0)
+    itbis = _safe_float(reg.get("itbis_facturado"))
     if total > 0 and itbis > (total * 0.185):
         errores.append("ITBIS > 18% del subtotal")
-    if float(reg.get("itbis_retenido") or 0) > itbis + 0.01:
+    if _safe_float(reg.get("itbis_retenido")) > itbis + 0.01:
         errores.append("ITBIS retenido > ITBIS facturado")
     return errores
 
@@ -182,28 +207,28 @@ def generar_txt_606(rnc_empresa: str, periodo: str, registros: List[Dict[str, An
     rnc_emp = limpiar_digitos(rnc_empresa)
     lineas = [f"606|{rnc_emp}|{periodo}|{len(registros)}"]
     for r in registros:
-        doc_limpio, tipo_id, _ = detectar_tipo_identificacion(r.get("rnc_cedula", ""))
-        serv = float(r.get("monto_servicios") or 0)
-        bienes = float(r.get("monto_bienes") or 0)
-        total = float(r.get("total_facturado") or (serv + bienes))
-        itbis_fact = float(r.get("itbis_facturado") or 0)
-        itbis_ret = float(r.get("itbis_retenido") or 0)
-        itbis_prop = float(r.get("itbis_proporcionalidad") or 0)
-        itbis_costo = float(r.get("itbis_costo") or 0)
+        doc_limpio, tipo_id, _ = detectar_tipo_identificacion(_safe_str(r.get("rnc_cedula")))
+        serv = _safe_float(r.get("monto_servicios"))
+        bienes = _safe_float(r.get("monto_bienes"))
+        total = _safe_float(r.get("total_facturado"), serv + bienes)
+        itbis_fact = _safe_float(r.get("itbis_facturado"))
+        itbis_ret = _safe_float(r.get("itbis_retenido"))
+        itbis_prop = _safe_float(r.get("itbis_proporcionalidad"))
+        itbis_costo = _safe_float(r.get("itbis_costo"))
         itbis_adel = max(0.0, itbis_fact - itbis_prop - itbis_costo)
-        tipo_ret_isr = str(r.get("tipo_retencion_isr") or "").strip()
-        monto_ret_isr = float(r.get("monto_retencion_isr") or 0)
+        tipo_ret_isr = _safe_str(r.get("tipo_retencion_isr"))
+        monto_ret_isr = _safe_float(r.get("monto_retencion_isr"))
         fecha_comp = normalizar_fecha_yyyymmdd(r.get("fecha_comprobante"), periodo)
         fecha_pago = normalizar_fecha_yyyymmdd(r.get("fecha_pago"), periodo) if (itbis_ret > 0 or monto_ret_isr > 0 or r.get("fecha_pago")) else ""
 
         cols = [
-            doc_limpio, tipo_id, str(r.get("tipo_bienes_servicios") or "02").zfill(2),
-            str(r.get("ncf") or "").upper().strip(), str(r.get("ncf_modificado") or "").upper().strip(),
+            doc_limpio, tipo_id, _safe_str(r.get("tipo_bienes_servicios"), "02").zfill(2),
+            _safe_str(r.get("ncf")).upper(), _safe_str(r.get("ncf_modificado")).upper(),
             fecha_comp, fecha_pago, fmt_num(serv), fmt_num(bienes), fmt_num(total),
             fmt_num(itbis_fact), fmt_num(itbis_ret), fmt_num(itbis_prop), fmt_num(itbis_costo),
             fmt_num(itbis_adel), "0.00", tipo_ret_isr, fmt_num(monto_ret_isr), "0.00",
-            fmt_num(r.get("impuesto_selectivo") or 0), fmt_num(r.get("otros_impuestos") or 0),
-            fmt_num(r.get("propina_legal") or 0), str(r.get("forma_pago") or "02").zfill(2),
+            fmt_num(r.get("impuesto_selectivo")), fmt_num(r.get("otros_impuestos")),
+            fmt_num(r.get("propina_legal")), _safe_str(r.get("forma_pago"), "02").zfill(2),
         ]
         lineas.append("|".join(cols))
     return "\n".join(lineas)
@@ -213,11 +238,11 @@ def generar_txt_607(rnc_empresa: str, periodo: str, registros: List[Dict[str, An
     rnc_emp = limpiar_digitos(rnc_empresa)
     lineas = [f"607|{rnc_emp}|{periodo}|{len(registros)}"]
     for r in registros:
-        doc_limpio, tipo_id, _ = detectar_tipo_identificacion(r.get("rnc_cedula", ""))
-        monto = float(r.get("total_facturado") or 0)
-        itbis = float(r.get("itbis_facturado") or 0)
-        total_cobrado = monto + itbis + float(r.get("propina_legal") or 0)
-        forma = str(r.get("forma_pago") or "01").zfill(2)
+        doc_limpio, tipo_id, _ = detectar_tipo_identificacion(_safe_str(r.get("rnc_cedula")))
+        monto = _safe_float(r.get("total_facturado"))
+        itbis = _safe_float(r.get("itbis_facturado"))
+        total_cobrado = monto + itbis + _safe_float(r.get("propina_legal"))
+        forma = _safe_str(r.get("forma_pago"), "01").zfill(2)
 
         efectivo = cheque = tarjeta = credito = bonos = permuta = otras = 0.0
         if forma == "01": efectivo = total_cobrado
@@ -227,18 +252,18 @@ def generar_txt_607(rnc_empresa: str, periodo: str, registros: List[Dict[str, An
         elif forma == "05": permuta = total_cobrado
         else: otras = total_cobrado
 
-        itbis_ret = float(r.get("itbis_retenido") or 0)
-        isr_ret = float(r.get("monto_retencion_isr") or 0)
+        itbis_ret = _safe_float(r.get("itbis_retenido"))
+        isr_ret = _safe_float(r.get("monto_retencion_isr"))
         fecha_comp = normalizar_fecha_yyyymmdd(r.get("fecha_comprobante"), periodo)
         fecha_ret = normalizar_fecha_yyyymmdd(r.get("fecha_pago"), periodo) if (itbis_ret > 0 or isr_ret > 0) else ""
 
         cols = [
-            doc_limpio, tipo_id, str(r.get("ncf") or "").upper().strip(),
-            str(r.get("ncf_modificado") or "").upper().strip(),
-            str(r.get("tipo_ingreso") or "01").zfill(2), fecha_comp, fecha_ret,
+            doc_limpio, tipo_id, _safe_str(r.get("ncf")).upper(),
+            _safe_str(r.get("ncf_modificado")).upper(),
+            _safe_str(r.get("tipo_ingreso"), "01").zfill(2), fecha_comp, fecha_ret,
             fmt_num(monto), fmt_num(itbis), fmt_num(itbis_ret), "0.00",
-            fmt_num(isr_ret), "0.00", fmt_num(r.get("impuesto_selectivo") or 0),
-            fmt_num(r.get("otros_impuestos") or 0), fmt_num(r.get("propina_legal") or 0),
+            fmt_num(isr_ret), "0.00", fmt_num(r.get("impuesto_selectivo")),
+            fmt_num(r.get("otros_impuestos")), fmt_num(r.get("propina_legal")),
             fmt_num(efectivo), fmt_num(cheque), fmt_num(tarjeta), fmt_num(credito),
             fmt_num(bonos), fmt_num(permuta), fmt_num(otras),
         ]
@@ -251,9 +276,9 @@ def generar_txt_608(rnc_empresa: str, periodo: str, registros: List[Dict[str, An
     lineas = [f"608|{rnc_emp}|{periodo}|{len(registros)}"]
     for r in registros:
         lineas.append("|".join([
-            str(r.get("ncf") or "").upper().strip(),
+            _safe_str(r.get("ncf")).upper(),
             normalizar_fecha_yyyymmdd(r.get("fecha_comprobante"), periodo),
-            str(r.get("tipo_anulacion") or "04").zfill(2),
+            _safe_str(r.get("tipo_anulacion"), "04").zfill(2),
         ]))
     return "\n".join(lineas)
 
@@ -263,14 +288,14 @@ def generar_txt_609(rnc_empresa: str, periodo: str, registros: List[Dict[str, An
     lineas = [f"609|{rnc_emp}|{periodo}|{len(registros)}"]
     for r in registros:
         lineas.append("|".join([
-            str(r.get("razon_social") or "PROVEEDOR EXTERIOR").strip()[:50],
+            _safe_str(r.get("razon_social"), "PROVEEDOR EXTERIOR")[:50],
             "1",
-            str(r.get("rnc_cedula") or "EXT0001").strip(),
+            _safe_str(r.get("rnc_cedula"), "EXT0001"),
             "USA",
-            str(r.get("tipo_bienes_servicios") or "02").zfill(2),
+            _safe_str(r.get("tipo_bienes_servicios"), "02").zfill(2),
             normalizar_fecha_yyyymmdd(r.get("fecha_comprobante"), periodo),
-            fmt_num(r.get("total_facturado") or 0),
-            fmt_num(r.get("monto_retencion_isr") or 0),
+            fmt_num(r.get("total_facturado")),
+            fmt_num(r.get("monto_retencion_isr")),
         ]))
     return "\n".join(lineas)
 
@@ -284,15 +309,15 @@ def calcular_it1(
     meses_atraso: int = 0,
 ) -> Dict[str, Any]:
     reglas = cargar_reglas_fiscales()
-    ventas_totales = sum(float(r.get("total_facturado") or 0) for r in registros_607)
-    itbis_cobrado = sum(float(r.get("itbis_facturado") or 0) for r in registros_607)
+    ventas_totales = sum(_safe_float(r.get("total_facturado")) for r in registros_607)
+    itbis_cobrado = sum(_safe_float(r.get("itbis_facturado")) for r in registros_607)
     ventas_gravadas_18 = round(itbis_cobrado / reglas["itbis_general"], 2) if itbis_cobrado > 0 else 0.0
     ventas_exentas = max(0.0, round(ventas_totales - ventas_gravadas_18, 2))
-    itbis_ret_terceros_ventas = sum(float(r.get("itbis_retenido") or 0) for r in registros_607)
+    itbis_ret_terceros_ventas = sum(_safe_float(r.get("itbis_retenido")) for r in registros_607)
 
-    compras_totales = sum(float(r.get("total_facturado") or 0) for r in registros_606)
-    itbis_compras_locales = sum(float(r.get("itbis_facturado") or 0) for r in registros_606)
-    itbis_ret_compras = sum(float(r.get("itbis_retenido") or 0) for r in registros_606)
+    compras_totales = sum(_safe_float(r.get("total_facturado")) for r in registros_606)
+    itbis_compras_locales = sum(_safe_float(r.get("itbis_facturado")) for r in registros_606)
+    itbis_ret_compras = sum(_safe_float(r.get("itbis_retenido")) for r in registros_606)
 
     coef = round(ventas_gravadas_18 / ventas_totales, 4) if ventas_totales > 0 else 1.0
     total_deducible = round((itbis_compras_locales + itbis_importaciones_dga) * coef, 2)
@@ -338,12 +363,12 @@ def calcular_ir17(
     retribuciones_complementarias: float = 0.0,
     dividendos_pagados: float = 0.0,
 ) -> Dict[str, Any]:
-    alq = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_606 if str(r.get("tipo_retencion_isr")) == "01")
-    hon = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_606 if str(r.get("tipo_retencion_isr")) == "02")
-    tec = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_606 if str(r.get("tipo_retencion_isr")) == "03")
-    otr = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_606 if str(r.get("tipo_retencion_isr")) == "04")
-    est = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_606 if str(r.get("tipo_retencion_isr")) == "07")
-    ext = sum(float(r.get("monto_retencion_isr") or 0) for r in registros_609)
+    alq = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_606 if _safe_str(r.get("tipo_retencion_isr")) == "01")
+    hon = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_606 if _safe_str(r.get("tipo_retencion_isr")) == "02")
+    tec = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_606 if _safe_str(r.get("tipo_retencion_isr")) == "03")
+    otr = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_606 if _safe_str(r.get("tipo_retencion_isr")) == "04")
+    est = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_606 if _safe_str(r.get("tipo_retencion_isr")) == "07")
+    ext = sum(_safe_float(r.get("monto_retencion_isr")) for r in registros_609)
 
     retrib_27 = round(retribuciones_complementarias * 0.27, 2)
     div_10 = round(dividendos_pagados * 0.10, 2)
@@ -374,8 +399,11 @@ def calcular_ir3_nomina(empleados: List[Dict[str, Any]]) -> Dict[str, Any]:
     detalle = []
     tot_bruto = tot_tss = tot_isr = 0.0
     for emp in empleados:
-        sal = float(emp.get("salario_bruto") or 0)
-        otr = float(emp.get("otros_ingresos_gravables") or 0)
+        nombre = _safe_str(emp.get("nombre"))
+        sal = _safe_float(emp.get("salario_bruto"))
+        otr = _safe_float(emp.get("otros_ingresos_gravables"))
+        if not nombre and sal == 0.0 and otr == 0.0:
+            continue
         afp = round(min(sal, 387050.0) * 0.0287, 2)
         sfs = round(min(sal, 193525.0) * 0.0304, 2)
         tss = round(afp + sfs, 2)
@@ -386,7 +414,7 @@ def calcular_ir3_nomina(empleados: List[Dict[str, Any]]) -> Dict[str, Any]:
         tot_tss += tss
         tot_isr += isr_mes
         detalle.append({
-            "cedula": emp.get("cedula"), "nombre": emp.get("nombre"),
+            "cedula": _safe_str(emp.get("cedula")), "nombre": nombre,
             "salario_bruto": round(sal + otr, 2), "afp_2_87": afp, "sfs_3_04": sfs,
             "base_imponible": round(base, 2), "isr_retenido_mes": isr_mes, "salario_neto": neto,
         })
@@ -514,7 +542,7 @@ def exportar_pdf_resumen(rnc_empresa: str, periodo: str, it1: Dict[str, Any], ir
     c.setFont("Helvetica-Bold", 14)
     c.drawString(50, 750, f"RESUMEN EJECUTIVO DE DECLARACIONES DGII - PERIODO {periodo}")
     c.setFont("Helvetica", 10)
-    c.drawString(50, 732, f"RNC Contribuyente: {rnc_empresa}   |   Normativa 2026 (Ley 30-26)")
+    c.drawString(50, 732, f"RNC Contribuyente: {rnc_empresa or 'NO ESPECIFICADO'}   |   Normativa 2026 (Ley 30-26)")
 
     y = 700
     for titulo, dic in [
@@ -592,15 +620,16 @@ def _parsear_xml_ecf(data: bytes, filename: str, rnc_empresa: str, periodo: str)
     rnc_comprador = limpiar_digitos(find_txt("RNCComprador"))
     encf = find_txt("eNCF").upper()
     fecha = normalizar_fecha_yyyymmdd(find_txt("FechaEmision"), periodo)
-    gravado = float(find_txt("MontoGravadoTotal", "0") or 0)
-    exento = float(find_txt("MontoExento", "0") or 0)
-    itbis = float(find_txt("TotalITBIS", "0") or 0)
+    gravado = _safe_float(find_txt("MontoGravadoTotal", "0"))
+    exento = _safe_float(find_txt("MontoExento", "0"))
+    itbis = _safe_float(find_txt("TotalITBIS", "0"))
     total_sub = round(gravado + exento, 2)
     if total_sub == 0:
-        monto_total = float(find_txt("MontoTotal", "0") or 0)
+        monto_total = _safe_float(find_txt("MontoTotal", "0"))
         total_sub = round(max(0.0, monto_total - itbis), 2)
 
-    es_venta = (rnc_emisor == limpiar_digitos(rnc_empresa))
+    rnc_emp = limpiar_digitos(rnc_empresa)
+    es_venta = bool(rnc_emp and rnc_emisor == rnc_emp)
     razon = find_txt("RazonSocialComprador" if es_venta else "RazonSocialEmisor", "Contribuyente e-CF")
     doc_contraparte = rnc_comprador if es_venta else rnc_emisor
 
@@ -617,9 +646,9 @@ def _parsear_xml_ecf(data: bytes, filename: str, rnc_empresa: str, periodo: str)
         "monto_bienes": 0.0,
         "total_facturado": total_sub,
         "itbis_facturado": itbis,
-        "itbis_retenido": float(find_txt("TotalITBISRetenido", "0") or 0),
+        "itbis_retenido": _safe_float(find_txt("TotalITBISRetenido", "0")),
         "tipo_retencion_isr": "",
-        "monto_retencion_isr": float(find_txt("TotalISRRetencion", "0") or 0),
+        "monto_retencion_isr": _safe_float(find_txt("TotalISRRetencion", "0")),
         "forma_pago": "02",
         "tipo_anulacion": "04",
         "origen_archivo": filename,
@@ -643,37 +672,38 @@ def _parsear_excel(data: bytes, filename: str, rnc_empresa: str, periodo: str) -
         return default
 
     for _, row in df.iterrows():
-        ncf = str(col_val(row, ["ncf", "comprobante", "e-ncf"], "")).strip().upper()
+        ncf = _safe_str(col_val(row, ["ncf", "comprobante", "e-ncf"], "")).upper()
         if not ncf:
             continue
-        fmt_raw = str(col_val(row, ["formato", "tipo_reporte"], "")).strip()
-        tipo_anula = str(col_val(row, ["anulacion", "anulación"], "")).strip()
+        fmt_raw = _safe_str(col_val(row, ["formato", "tipo_reporte"], ""))
+        tipo_anula = _safe_str(col_val(row, ["anulacion", "anulación"], ""))
         formato = fmt_raw if fmt_raw in {"606", "607", "608", "609"} else ("608" if tipo_anula else "606")
 
-        serv = float(col_val(row, ["servicio", "monto_servicios"], 0) or 0)
-        bienes = float(col_val(row, ["bien", "monto_bienes"], 0) or 0)
-        total = float(col_val(row, ["subtotal", "monto_facturado", "total_facturado", "gravado"], serv + bienes) or 0)
+        serv = _safe_float(col_val(row, ["servicio", "monto_servicios"], 0))
+        bienes = _safe_float(col_val(row, ["bien", "monto_bienes"], 0))
+        total = _safe_float(col_val(row, ["subtotal", "monto_facturado", "total_facturado", "gravado"], serv + bienes), serv + bienes)
         if serv == 0 and bienes == 0 and total > 0:
             bienes = total
 
+        rnc_raw = _safe_str(col_val(row, ["rnc", "cedula", "cédula", "identificacion"], ""))
         reg = {
             "formato": formato,
-            "rnc_cedula": limpiar_digitos(str(col_val(row, ["rnc", "cedula", "cédula", "identificacion"], ""))) or str(col_val(row, ["rnc", "identificacion"], "")),
-            "razon_social": str(col_val(row, ["razon", "razón", "proveedor", "cliente", "nombre", "motivo"], "Contribuyente Excel")),
+            "rnc_cedula": limpiar_digitos(rnc_raw) or rnc_raw,
+            "razon_social": _safe_str(col_val(row, ["razon", "razón", "proveedor", "cliente", "nombre", "motivo"], "Contribuyente Excel")),
             "ncf": ncf,
-            "ncf_modificado": str(col_val(row, ["modificado"], "")).strip().upper(),
-            "fecha_comprobante": normalizar_fecha_yyyymmdd(str(col_val(row, ["fecha"], "")), periodo),
-            "tipo_bienes_servicios": str(col_val(row, ["tipo_bien", "gasto", "categoria"], "02")).zfill(2)[:2],
-            "tipo_ingreso": str(col_val(row, ["tipo_ingreso"], "01")).zfill(2)[:2],
+            "ncf_modificado": _safe_str(col_val(row, ["modificado"], "")).upper(),
+            "fecha_comprobante": normalizar_fecha_yyyymmdd(_safe_str(col_val(row, ["fecha"], "")), periodo),
+            "tipo_bienes_servicios": _safe_str(col_val(row, ["tipo_bien", "gasto", "categoria"], "02")).zfill(2)[:2],
+            "tipo_ingreso": _safe_str(col_val(row, ["tipo_ingreso"], "01")).zfill(2)[:2],
             "monto_servicios": round(serv, 2),
             "monto_bienes": round(bienes, 2),
             "total_facturado": round(total, 2),
-            "itbis_facturado": round(float(col_val(row, ["itbis_fact", "itbis"], 0) or 0), 2),
-            "itbis_retenido": round(float(col_val(row, ["itbis_ret"], 0) or 0), 2),
-            "tipo_retencion_isr": str(col_val(row, ["tipo_ret"], "")).strip(),
-            "monto_retencion_isr": round(float(col_val(row, ["isr_ret", "retencion_isr"], 0) or 0), 2),
-            "forma_pago": str(col_val(row, ["forma_pago", "pago"], "02")).zfill(2)[:2],
-            "tipo_anulacion": str(tipo_anula or "04").zfill(2)[:2],
+            "itbis_facturado": round(_safe_float(col_val(row, ["itbis_fact", "itbis"], 0)), 2),
+            "itbis_retenido": round(_safe_float(col_val(row, ["itbis_ret"], 0)), 2),
+            "tipo_retencion_isr": _safe_str(col_val(row, ["tipo_ret"], "")),
+            "monto_retencion_isr": round(_safe_float(col_val(row, ["isr_ret", "retencion_isr"], 0)), 2),
+            "forma_pago": _safe_str(col_val(row, ["forma_pago", "pago"], "02")).zfill(2)[:2],
+            "tipo_anulacion": (tipo_anula or "04").zfill(2)[:2],
             "origen_archivo": filename,
         }
         reg["errores"] = auditar_registro_606(reg, periodo) if formato == "606" else []
@@ -687,7 +717,7 @@ def _parsear_texto_fiscal(texto: str, filename: str, rnc_empresa: str, periodo: 
 
     if "ANULADO" in up or "ANULACIÓN" in up or "ANULACION" in up:
         formato = "608"
-    elif "FACTURA DE VENTA" in up or "VENTA A CLIENTE" in up or f"EMISOR: {rnc_emp}" in up.replace("-", ""):
+    elif "FACTURA DE VENTA" in up or "VENTA A CLIENTE" in up or (rnc_emp and f"EMISOR: {rnc_emp}" in up.replace("-", "")):
         formato = "607"
     elif "EXTERIOR" in up or "FOREIGN" in up or "SOFTWARE LICENSE" in up:
         formato = "609"
@@ -817,126 +847,7 @@ def procesar_lote_multiformato_sync(
 
 
 # ==============================================================================
-# 4. GENERADOR DE LOTE DEMO MULTIFORMATO (JPG, PDF, DOCX, XML, XLSX)
-# ==============================================================================
-def rnc_valido(base8: str) -> str:
-    return base8 + calcular_digito_rnc(base8)
-
-
-def cedula_valida(base10: str) -> str:
-    return base10 + calcular_digito_cedula(base10)
-
-
-def generar_lote_demo_multiformato(rnc_empresa: str = "131000018", periodo: str = "202611") -> List[Tuple[str, bytes]]:
-    fecha_ddmmyyyy = f"12/{periodo[4:6]}/{periodo[:4]}"
-    fecha_yyyymmdd = f"{periodo}14"
-
-    rnc_ferreteria = rnc_valido("10100157")
-    rnc_telecom = rnc_valido("10188823")
-    ced_abogado = cedula_valida("0011456789")
-    ced_tecnico = cedula_valida("0019876543")
-    rnc_cliente = rnc_valido("13055442")
-
-    archivos: List[Tuple[str, bytes]] = []
-
-    img = Image.new("RGB", (820, 480), color=(255, 255, 255))
-    draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
-    texto_jpg = (
-        f"PROVEEDOR: FERRETERIA NACIONAL CARIBE SRL\n"
-        f"RNC: {rnc_ferreteria}\n"
-        f"FACTURA DE CREDITO FISCAL\n"
-        f"NCF: B0100004521\n"
-        f"FECHA: {fecha_ddmmyyyy}\n"
-        f"SUBTOTAL: RD$ 25,000.00\n"
-        f"ITBIS 18%: RD$ 4,500.00\n"
-        f"TOTAL A PAGAR: RD$ 29,500.00\n"
-        f"FORMA DE PAGO: TRANSFERENCIA\n"
-    )
-    draw.multiline_text((40, 40), texto_jpg, fill=(10, 10, 10), font=font, spacing=14)
-    buf_jpg = io.BytesIO()
-    img.save(buf_jpg, format="JPEG", quality=95)
-    archivos.append(("factura_ferreteria_606.jpg", buf_jpg.getvalue()))
-
-    buf_pdf = io.BytesIO()
-    c = canvas.Canvas(buf_pdf, pagesize=letter)
-    c.setFont("Helvetica-Bold", 14)
-    c.drawString(60, 730, "FACTURA DE HONORARIOS PROFESIONALES")
-    c.setFont("Helvetica", 11)
-    y = 695
-    for ln in [
-        "PROVEEDOR: LIC. CARLOS MENDOZA PEREZ (PERSONA FISICA)",
-        f"CEDULA: {ced_abogado}",
-        "NCF: B0100000188",
-        f"FECHA: {fecha_ddmmyyyy}",
-        "CONCEPTO: HONORARIOS SERVICIOS LEGALES CORPORATIVOS",
-        "SUBTOTAL: RD$ 40,000.00",
-        "ITBIS 18%: RD$ 7,200.00",
-        "ITBIS RETENIDO: RD$ 7,200.00",
-        "RETENCION 15% ISR: RD$ 6,000.00",
-        "TOTAL A PAGAR: RD$ 34,000.00",
-    ]:
-        c.drawString(60, y, ln)
-        y -= 22
-    c.showPage()
-    c.save()
-    archivos.append(("honorarios_abogado_606.pdf", buf_pdf.getvalue()))
-
-    doc = Document()
-    doc.add_heading("RECIBO DE SERVICIO TECNICO ELECTRICO", level=2)
-    for p in [
-        "PROVEEDOR: JOSE LUIS RAMIREZ (TECNICO)",
-        f"CEDULA: {ced_tecnico}",
-        "NCF: B0100000095",
-        f"FECHA: {fecha_ddmmyyyy}",
-        "CONCEPTO: SERVICIO TECNICO MANTENIMIENTO PLANTA ELECTRICA",
-        "SUBTOTAL: RD$ 15,000.00",
-        "ITBIS 18%: RD$ 2,700.00",
-        "ITBIS RETENIDO: RD$ 2,700.00",
-        "RETENCION 3% ISR: RD$ 450.00",
-        "TOTAL A PAGAR: RD$ 14,550.00",
-    ]:
-        doc.add_paragraph(p)
-    buf_doc = io.BytesIO()
-    doc.save(buf_doc)
-    archivos.append(("servicio_tecnico_606.docx", buf_doc.getvalue()))
-
-    xml_ecf = f"""<?xml version="1.0" encoding="UTF-8"?>
-<ECF>
-  <Encabezado>
-    <IdDoc><TipoeCF>31</TipoeCF><eNCF>E310000007812</eNCF><FechaEmision>{periodo[:4]}-{periodo[4:6]}-10</FechaEmision></IdDoc>
-    <Emisor><RNCEmisor>{rnc_telecom}</RNCEmisor><RazonSocialEmisor>CLARO DOMINICANA SA</RazonSocialEmisor></Emisor>
-    <Comprador><RNCComprador>{rnc_empresa}</RNCComprador></Comprador>
-    <Totales><MontoGravadoTotal>12500.00</MontoGravadoTotal><MontoExento>0.00</MontoExento><TotalITBIS>2250.00</TotalITBIS><MontoTotal>14750.00</MontoTotal></Totales>
-  </Encabezado>
-</ECF>""".encode("utf-8")
-    archivos.append(("telecom_ecf_E31_606.xml", xml_ecf))
-
-    wb = Workbook()
-    ws = wb.active
-    ws.append(["formato", "rnc_cedula", "razon_social", "ncf", "fecha", "tipo_bienes_servicios", "monto_servicios", "monto_bienes", "subtotal", "itbis", "isr_ret", "forma_pago", "anulacion"])
-    ws.append(["607", rnc_cliente, "DISTRIBUIDORA QUISQUEYA SRL", "B0100000810", fecha_yyyymmdd, "01", 0, 120000.00, 120000.00, 21600.00, 0, "02", ""])
-    ws.append(["607", "", "CONSUMIDOR FINAL", "B0200003105", fecha_yyyymmdd, "01", 0, 45000.00, 45000.00, 8100.00, 0, "03", ""])
-    ws.append(["608", rnc_empresa, "ERROR DE DIGITACION EN FACTURA", "B0100000809", fecha_yyyymmdd, "", 0, 0, 0, 0, 0, "", "04"])
-    ws.append(["609", "US-98441200", "CLOUD HOSTING & SOFTWARE INC (USA)", "EXT0001", fecha_yyyymmdd, "02", 20000.00, 0, 20000.00, 0, 3000.00, "02", ""])
-    buf_xlsx = io.BytesIO()
-    wb.save(buf_xlsx)
-    archivos.append(("lote_ventas_anulados_607_608_609.xlsx", buf_xlsx.getvalue()))
-
-    return archivos
-
-
-def generar_zip_demo(rnc_empresa: str = "131000018", periodo: str = "202611") -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for nombre, contenido in generar_lote_demo_multiformato(rnc_empresa, periodo):
-            zf.writestr(nombre, contenido)
-    buf.seek(0)
-    return buf.getvalue()
-
-
-# ==============================================================================
-# 5. AUTO-REPARACIÓN & IA OPCIONAL (GEMINI)
+# 4. AUTO-REPARACIÓN & IA OPCIONAL (GEMINI)
 # ==============================================================================
 def _corregir_ocr_digitos(s: str) -> str:
     mapa = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "B": "8"})
@@ -947,14 +858,14 @@ def reparar_registro_automatico(reg: Dict[str, Any], periodo: str) -> Tuple[Dict
     acciones = []
     r = dict(reg)
 
-    ncf = str(r.get("ncf") or "").strip().upper()
+    ncf = _safe_str(r.get("ncf")).upper()
     if len(ncf) >= 11 and ncf[0] in {"B", "E"}:
         ncf_reparado = ncf[0] + _corregir_ocr_digitos(ncf[1:])
         if ncf_reparado != ncf:
             r["ncf"] = ncf_reparado
             acciones.append(f"NCF corregido de {ncf} a {ncf_reparado}")
 
-    doc_raw = str(r.get("rnc_cedula") or "").strip()
+    doc_raw = _safe_str(r.get("rnc_cedula"))
     doc_num = re.sub(r"\D", "", _corregir_ocr_digitos(doc_raw))
     if doc_num and doc_num != doc_raw:
         r["rnc_cedula"] = doc_num
@@ -965,9 +876,9 @@ def reparar_registro_automatico(reg: Dict[str, Any], periodo: str) -> Tuple[Dict
         r["fecha_comprobante"] = fecha_norm
         acciones.append(f"Fecha normalizada a {fecha_norm}")
 
-    serv = float(r.get("monto_servicios") or 0)
-    bienes = float(r.get("monto_bienes") or 0)
-    total = float(r.get("total_facturado") or 0)
+    serv = _safe_float(r.get("monto_servicios"))
+    bienes = _safe_float(r.get("monto_bienes"))
+    total = _safe_float(r.get("total_facturado"))
     if total == 0 and (serv + bienes) > 0:
         r["total_facturado"] = round(serv + bienes, 2)
         acciones.append("Total recalculado")
@@ -981,7 +892,7 @@ def reparar_registro_automatico(reg: Dict[str, Any], periodo: str) -> Tuple[Dict
     if r.get("formato") == "606":
         r["errores"] = auditar_registro_606(r, periodo)
     else:
-        ok, _ = validar_ncf(r.get("ncf", ""))
+        ok, _ = validar_ncf(_safe_str(r.get("ncf")))
         r["errores"] = [] if ok else [f"NCF inválido: {r.get('ncf')}"]
     return r, acciones
 
@@ -1024,17 +935,17 @@ def diagnosticar_salud_sistema(is_pg: bool) -> Dict[str, Any]:
         ocr_ver = "No instalado en SO (PDF/Excel/Word/XML activos)"
     reglas = cargar_reglas_fiscales()
     return {
-        "base_datos": "Cloud PostgreSQL (Sync Multi-Dispositivo Activo)" if is_pg else "SQLite Local",
+        "base_datos": "Cloud PostgreSQL (Sync Multi-Dispositivo Activo)" if is_pg else "SQLite Local (Limpia)",
         "motor_ocr_tesseract": ocr_ver,
         "version_reglas_fiscales": reglas.get("version", "2026"),
-        "estado_general": "100% Operativo",
+        "estado_general": "100% Producción - Cero Datos de Prueba",
     }
 
 
 # ==============================================================================
-# 6. BASE DE DATOS DUAL (CLOUD POSTGRESQL PC+CELULAR / SQLITE LOCAL)
+# 5. BASE DE DATOS LIMPIA (SIN DATOS DE PRUEBA)
 # ==============================================================================
-DB_PATH = "dgii_tax_streamlit.db"
+DB_PATH = "dgii_tax_prod.db"
 
 
 def _get_database_url() -> str:
@@ -1115,14 +1026,6 @@ def init_db():
             otros_ingresos_gravables REAL DEFAULT 0
         )
     """)
-    cnt = _exec("SELECT COUNT(*) AS c FROM nomina", fetch=True)[0]["c"]
-    if cnt == 0:
-        for ced, nom, sal, otr in [
-            (cedula_valida("0010123456"), "María Altagracia Pérez", 85000.00, 5000.00),
-            (cedula_valida("0010654321"), "Juan Pablo Rodríguez", 52000.00, 0.00),
-            (cedula_valida("0010998877"), "Ana Sofía Martínez", 32000.00, 0.00),
-        ]:
-            _exec("INSERT INTO nomina (cedula, nombre, salario_bruto, otros_ingresos_gravables) VALUES (?, ?, ?, ?)", (ced, nom, sal, otr))
 
 
 def guardar_registros(periodo: str, items: List[Dict[str, Any]]):
@@ -1139,14 +1042,14 @@ def guardar_registros(periodo: str, items: List[Dict[str, Any]]):
                 forma_pago, tipo_anulacion, origen_archivo, errores_json, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                periodo, r.get("formato"), r.get("rnc_cedula", ""), r.get("razon_social", ""),
-                r.get("ncf", ""), r.get("ncf_modificado", ""), r.get("fecha_comprobante", ""),
-                r.get("tipo_bienes_servicios", "02"), r.get("tipo_ingreso", "01"),
-                float(r.get("monto_servicios") or 0), float(r.get("monto_bienes") or 0),
-                float(r.get("total_facturado") or 0), float(r.get("itbis_facturado") or 0),
-                float(r.get("itbis_retenido") or 0), r.get("tipo_retencion_isr", ""),
-                float(r.get("monto_retencion_isr") or 0), r.get("forma_pago", "02"),
-                r.get("tipo_anulacion", "04"), r.get("origen_archivo", "Manual"),
+                periodo, r.get("formato"), _safe_str(r.get("rnc_cedula")), _safe_str(r.get("razon_social")),
+                _safe_str(r.get("ncf")), _safe_str(r.get("ncf_modificado")), _safe_str(r.get("fecha_comprobante")),
+                _safe_str(r.get("tipo_bienes_servicios"), "02"), _safe_str(r.get("tipo_ingreso"), "01"),
+                _safe_float(r.get("monto_servicios")), _safe_float(r.get("monto_bienes")),
+                _safe_float(r.get("total_facturado")), _safe_float(r.get("itbis_facturado")),
+                _safe_float(r.get("itbis_retenido")), _safe_str(r.get("tipo_retencion_isr")),
+                _safe_float(r.get("monto_retencion_isr")), _safe_str(r.get("forma_pago"), "02"),
+                _safe_str(r.get("tipo_anulacion"), "04"), _safe_str(r.get("origen_archivo"), "Manual"),
                 json.dumps(r.get("errores", []), ensure_ascii=False), ahora,
             ),
         )
@@ -1164,7 +1067,7 @@ def obtener_por_periodo(periodo: str) -> Dict[str, List[Dict[str, Any]]]:
 
 def obtener_ultimo_evento(periodo: str) -> str:
     rows = _exec("SELECT MAX(updated_at) AS ult FROM registros WHERE periodo = ?", (periodo,), fetch=True)
-    return rows[0]["ult"] if rows and rows[0]["ult"] else "Sin movimientos aún"
+    return rows[0]["ult"] if rows and rows[0]["ult"] else "Base limpia — sin movimientos aún"
 
 
 def reemplazar_registros_formato(periodo: str, formato: str, items: List[Dict[str, Any]]):
@@ -1176,6 +1079,11 @@ def limpiar_periodo(periodo: str):
     _exec("DELETE FROM registros WHERE periodo = ?", (periodo,))
 
 
+def reiniciar_base_completa():
+    _exec("DELETE FROM registros")
+    _exec("DELETE FROM nomina")
+
+
 def obtener_nomina() -> List[Dict[str, Any]]:
     return _exec("SELECT * FROM nomina ORDER BY id", fetch=True)
 
@@ -1183,14 +1091,20 @@ def obtener_nomina() -> List[Dict[str, Any]]:
 def guardar_nomina(items: List[Dict[str, Any]]):
     _exec("DELETE FROM nomina")
     for e in items:
+        ced = _safe_str(e.get("cedula"))
+        nom = _safe_str(e.get("nombre"))
+        sal = _safe_float(e.get("salario_bruto"))
+        otr = _safe_float(e.get("otros_ingresos_gravables"))
+        if not nom and sal == 0.0 and otr == 0.0:
+            continue
         _exec(
             "INSERT INTO nomina (cedula, nombre, salario_bruto, otros_ingresos_gravables) VALUES (?, ?, ?, ?)",
-            (str(e.get("cedula", "")), str(e.get("nombre", "")), float(e.get("salario_bruto") or 0), float(e.get("otros_ingresos_gravables") or 0)),
+            (ced, nom, sal, otr),
         )
 
 
 # ==============================================================================
-# 7. INTERFAZ STREAMLIT FULL (PC + CELULAR EN TIEMPO REAL)
+# 6. INTERFAZ PRODUCCIÓN STREAMLIT (PC + CELULAR EN TIEMPO REAL)
 # ==============================================================================
 st.set_page_config(page_title="DGII Tax Suite RD 2026", page_icon="🇩🇴", layout="wide")
 init_db()
@@ -1203,29 +1117,17 @@ def _get_secret(key: str) -> str:
         return ""
 
 
+periodo_actual_default = datetime.now().strftime("%Y%m")
+
 with st.sidebar:
     st.title("🇩🇴 DGII Tax Suite 2026")
-    st.caption("PC + Celular Sync • Ley 30-26 • Auto-Repair")
-    rnc_empresa = st.text_input("RNC Contribuyente", value="131000018")
-    periodo = st.text_input("Período Fiscal (AAAAMM)", value="202611")
+    st.caption("Producción • PC + Celular Sync • Ley 30-26")
+    rnc_empresa = st.text_input("RNC Contribuyente (9 dígitos)", value="", placeholder="Ej. 131000018")
+    periodo = st.text_input("Período Fiscal (AAAAMM)", value=periodo_actual_default)
+    if rnc_empresa and not validar_rnc(rnc_empresa):
+        st.warning("⚠️ El RNC ingresado no pasa validación Módulo 11 de la DGII.")
     sync_live = st.toggle("🔄 Sync Multi-Dispositivo en Vivo (5s)", value=True)
     st.divider()
-
-    if st.button("⚡ Cargar Lote Demo Multiformato", use_container_width=True, type="primary"):
-        with st.spinner("Escaneando JPG, PDF, Word, Excel y XML simultáneamente..."):
-            demo_files = generar_lote_demo_multiformato(rnc_empresa, periodo)
-            procesados = procesar_lote_multiformato_sync(demo_files, rnc_empresa, periodo)
-            guardar_registros(periodo, procesados)
-        st.success(f"✅ {len(procesados)} comprobantes procesados.")
-        st.rerun()
-
-    st.download_button(
-        "📦 Descargar Facturas Demo (.ZIP)",
-        data=generar_zip_demo(rnc_empresa, periodo),
-        file_name=f"lote_demo_multiformato_{periodo}.zip",
-        mime="application/zip",
-        use_container_width=True,
-    )
 
     if st.button("🛠 Auto-Reparar Registros con Alertas", use_container_width=True):
         datos_act = obtener_por_periodo(periodo)
@@ -1233,7 +1135,7 @@ with st.sidebar:
         for fmt_k in ["606", "607", "608", "609"]:
             reparados = [reparar_con_ia_opcional(item, periodo, gemini_key)[0] for item in datos_act[fmt_k]]
             reemplazar_registros_formato(periodo, fmt_k, reparados)
-        st.success("Auto-reparación ejecutada.")
+        st.success("Auto-reparación completada.")
         st.rerun()
 
     if st.button("🗑 Limpiar Período Actual", use_container_width=True):
@@ -1241,10 +1143,17 @@ with st.sidebar:
         st.warning(f"Registros de {periodo} eliminados.")
         st.rerun()
 
+    with st.expander("🧹 Reinicio Total de Base de Datos"):
+        confirm_wipe = st.checkbox("Confirmar borrado completo (todos los períodos y nómina)")
+        if st.button("Borrar Toda la Base", disabled=not confirm_wipe, use_container_width=True):
+            reiniciar_base_completa()
+            st.success("Base de datos reiniciada en blanco.")
+            st.rerun()
+
     with st.expander("🩺 Diagnóstico del Sistema"):
         st.json(diagnosticar_salud_sistema(is_postgres()))
 
-st.title("Sistema Integral de Impuestos DGII — República Dominicana")
+st.title("Sistema Integral de Impuestos DGII — Producción")
 
 
 @st.fragment(run_every="5s" if sync_live else None)
@@ -1261,10 +1170,11 @@ def panel_sincronizacion_en_vivo():
 
 
 panel_sincronizacion_en_vivo()
-st.info("ℹ️ **Nota:** El formato oficial de Compras en la DGII es el **606** (frecuentemente escrito por error como 605). Este sistema genera **606, 607, 608, 609, IT-1, IR-17 (Ley 30-26), IR-3, IR-1, IR-2 y RST**.")
+st.info("ℹ️ **Nota:** El formato oficial de Compras en la DGII es el **606** (comúnmente referido como 605). Este sistema genera **606, 607, 608, 609, IT-1, IR-17 (Ley 30-26), IR-3, IR-1, IR-2 y RST**.")
 
 datos = obtener_por_periodo(periodo)
 nomina_actual = obtener_nomina()
+rnc_limpio_export = limpiar_digitos(rnc_empresa) or "000000000"
 
 tab_scan, tab_fmt, tab_it1, tab_ir17, tab_ir3, tab_anual = st.tabs([
     "📷 Escáner Multiformato",
@@ -1287,7 +1197,7 @@ with tab_scan:
         lote = [(f.name, f.getvalue()) for f in archivos_subidos]
         gemini_key = _get_secret("GEMINI_API_KEY")
         with st.spinner(f"Escaneando {len(lote)} archivo(s) en paralelo con auto-reparación..."):
-            res = procesar_lote_multiformato_sync(lote, rnc_empresa, periodo)
+            res = procesar_lote_multiformato_sync(lote, rnc_limpio_export, periodo)
             res_limpios = []
             for r in res:
                 if r.get("formato") != "ERROR":
@@ -1304,52 +1214,56 @@ with tab_scan:
 
 with tab_fmt:
     col_d1, col_d2, col_d3, col_d4 = st.columns(4)
-    col_d1.download_button("⬇ TXT 606 (Compras)", generar_txt_606(rnc_empresa, periodo, datos["606"]), f"DGII_F_606_{rnc_empresa}_{periodo}.txt")
-    col_d2.download_button("⬇ TXT 607 (Ventas)", generar_txt_607(rnc_empresa, periodo, datos["607"]), f"DGII_F_607_{rnc_empresa}_{periodo}.txt")
-    col_d3.download_button("⬇ TXT 608 (Anulados)", generar_txt_608(rnc_empresa, periodo, datos["608"]), f"DGII_F_608_{rnc_empresa}_{periodo}.txt")
-    col_d4.download_button("⬇ TXT 609 (Exterior)", generar_txt_609(rnc_empresa, periodo, datos["609"]), f"DGII_F_609_{rnc_empresa}_{periodo}.txt")
+    col_d1.download_button("⬇ TXT 606 (Compras)", generar_txt_606(rnc_limpio_export, periodo, datos["606"]), f"DGII_F_606_{rnc_limpio_export}_{periodo}.txt")
+    col_d2.download_button("⬇ TXT 607 (Ventas)", generar_txt_607(rnc_limpio_export, periodo, datos["607"]), f"DGII_F_607_{rnc_limpio_export}_{periodo}.txt")
+    col_d3.download_button("⬇ TXT 608 (Anulados)", generar_txt_608(rnc_limpio_export, periodo, datos["608"]), f"DGII_F_608_{rnc_limpio_export}_{periodo}.txt")
+    col_d4.download_button("⬇ TXT 609 (Exterior)", generar_txt_609(rnc_limpio_export, periodo, datos["609"]), f"DGII_F_609_{rnc_limpio_export}_{periodo}.txt")
+
+    cols_str = {"rnc_cedula", "razon_social", "ncf", "fecha_comprobante", "tipo_bienes_servicios", "tipo_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo"}
+    cols_std = [
+        "rnc_cedula", "razon_social", "ncf", "fecha_comprobante",
+        "tipo_bienes_servicios", "monto_servicios", "monto_bienes",
+        "total_facturado", "itbis_facturado", "itbis_retenido",
+        "tipo_retencion_isr", "monto_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo",
+    ]
 
     for fmt in ["606", "607", "608", "609"]:
         st.markdown(f"### Formato {fmt} ({len(datos[fmt])} registros)")
-        cols_std = [
-            "rnc_cedula", "razon_social", "ncf", "fecha_comprobante",
-            "tipo_bienes_servicios", "monto_servicios", "monto_bienes",
-            "total_facturado", "itbis_facturado", "itbis_retenido",
-            "tipo_retencion_isr", "monto_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo"
-        ]
-        df_fmt = pd.DataFrame(datos[fmt]) if datos[fmt] else pd.DataFrame(columns=cols_std)
-        for c in cols_std:
-            if c not in df_fmt.columns:
-                df_fmt[c] = "" if c in {"rnc_cedula", "razon_social", "ncf", "fecha_comprobante", "tipo_bienes_servicios", "tipo_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo"} else 0.0
-        df_view = df_fmt[cols_std].copy()
-        df_view["auditoria"] = [
-            "✔ OK" if not r.get("errores") else "⚠ " + "; ".join(r.get("errores", []))
-            for r in datos[fmt]
-        ] if datos[fmt] else []
+        if datos[fmt]:
+            df_fmt = pd.DataFrame(datos[fmt])
+            for c in cols_std:
+                if c not in df_fmt.columns:
+                    df_fmt[c] = "" if c in cols_str else 0.0
+            df_view = df_fmt[cols_std].copy()
+            df_view["auditoria"] = ["✔ OK" if not r.get("errores") else "⚠ " + "; ".join(r.get("errores", [])) for r in datos[fmt]]
+        else:
+            df_view = pd.DataFrame({c: pd.Series(dtype="string" if c in cols_str else "float64") for c in cols_std})
+            df_view["auditoria"] = pd.Series(dtype="string")
 
         edited = st.data_editor(df_view, num_rows="dynamic", use_container_width=True, key=f"editor_{fmt}")
         if st.button(f"💾 Guardar y Sincronizar Formato {fmt}", key=f"save_{fmt}"):
             nuevos = []
             for _, row in edited.iterrows():
-                if not str(row.get("ncf") or "").strip():
+                ncf_val = _safe_str(row.get("ncf")).upper()
+                if not ncf_val:
                     continue
                 item = {
                     "formato": fmt,
-                    "rnc_cedula": str(row.get("rnc_cedula") or ""),
-                    "razon_social": str(row.get("razon_social") or ""),
-                    "ncf": str(row.get("ncf") or "").upper(),
-                    "fecha_comprobante": str(row.get("fecha_comprobante") or ""),
-                    "tipo_bienes_servicios": str(row.get("tipo_bienes_servicios") or "02"),
-                    "monto_servicios": float(row.get("monto_servicios") or 0),
-                    "monto_bienes": float(row.get("monto_bienes") or 0),
-                    "total_facturado": float(row.get("total_facturado") or 0),
-                    "itbis_facturado": float(row.get("itbis_facturado") or 0),
-                    "itbis_retenido": float(row.get("itbis_retenido") or 0),
-                    "tipo_retencion_isr": str(row.get("tipo_retencion_isr") or ""),
-                    "monto_retencion_isr": float(row.get("monto_retencion_isr") or 0),
-                    "forma_pago": str(row.get("forma_pago") or "02"),
-                    "tipo_anulacion": str(row.get("tipo_anulacion") or "04"),
-                    "origen_archivo": str(row.get("origen_archivo") or "Editor"),
+                    "rnc_cedula": _safe_str(row.get("rnc_cedula")),
+                    "razon_social": _safe_str(row.get("razon_social")),
+                    "ncf": ncf_val,
+                    "fecha_comprobante": _safe_str(row.get("fecha_comprobante")),
+                    "tipo_bienes_servicios": _safe_str(row.get("tipo_bienes_servicios"), "02"),
+                    "monto_servicios": _safe_float(row.get("monto_servicios")),
+                    "monto_bienes": _safe_float(row.get("monto_bienes")),
+                    "total_facturado": _safe_float(row.get("total_facturado")),
+                    "itbis_facturado": _safe_float(row.get("itbis_facturado")),
+                    "itbis_retenido": _safe_float(row.get("itbis_retenido")),
+                    "tipo_retencion_isr": _safe_str(row.get("tipo_retencion_isr")),
+                    "monto_retencion_isr": _safe_float(row.get("monto_retencion_isr")),
+                    "forma_pago": _safe_str(row.get("forma_pago"), "02"),
+                    "tipo_anulacion": _safe_str(row.get("tipo_anulacion"), "04"),
+                    "origen_archivo": _safe_str(row.get("origen_archivo"), "Editor"),
                 }
                 if fmt == "606":
                     item["errores"] = auditar_registro_606(item, periodo)
@@ -1395,8 +1309,16 @@ with tab_ir17:
 
 with tab_ir3:
     st.subheader("IR-3 — Retenciones de Asalariados (Escala 2026 + TSS)")
-    cols_nom = ["cedula", "nombre", "salario_bruto", "otros_ingresos_gravables"]
-    df_nom = pd.DataFrame(nomina_actual)[cols_nom] if nomina_actual else pd.DataFrame(columns=cols_nom)
+    if nomina_actual:
+        df_nom = pd.DataFrame(nomina_actual)[["cedula", "nombre", "salario_bruto", "otros_ingresos_gravables"]]
+    else:
+        df_nom = pd.DataFrame({
+            "cedula": pd.Series(dtype="string"),
+            "nombre": pd.Series(dtype="string"),
+            "salario_bruto": pd.Series(dtype="float64"),
+            "otros_ingresos_gravables": pd.Series(dtype="float64"),
+        })
+
     ed_nom = st.data_editor(df_nom, num_rows="dynamic", use_container_width=True, key="editor_nomina")
     if st.button("💾 Guardar Nómina"):
         guardar_nomina(ed_nom.to_dict("records"))
@@ -1408,20 +1330,23 @@ with tab_ir3:
     n1.metric("Nómina Bruta", f"RD$ {ir3['resumen']['nomina_bruta']:,.2f}")
     n2.metric("Total TSS Empleado (5.91%)", f"RD$ {ir3['resumen']['total_tss_empleado']:,.2f}")
     n3.metric("Total ISR a Pagar IR-3", f"RD$ {ir3['resumen']['total_isr_a_pagar_ir3']:,.2f}")
-    st.dataframe(pd.DataFrame(ir3["detalle"]), use_container_width=True, hide_index=True)
+    if ir3["detalle"]:
+        st.dataframe(pd.DataFrame(ir3["detalle"]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("Sin empleados registrados en nómina todavía.")
 
 with tab_anual:
     st.subheader("Declaraciones Juradas Anuales (IR-1 / IR-2 / RST) y Reportes Consolidados")
     regimen = st.selectbox("Selecciona Declaración Anual", ["IR-2 (Sociedades 27% / 30%)", "IR-1 (Persona Física Escala 2026)", "RST (Régimen Simplificado)"])
     a1, a2, a3 = st.columns(3)
-    ing_anual = a1.number_input("Ingresos Brutos Anuales RD$", min_value=0.0, value=4800000.0, step=50000.0)
-    gast_anual = a2.number_input("Costos y Gastos Deducibles RD$", min_value=0.0, value=3100000.0, step=50000.0)
-    cred_anual = a3.number_input("Anticipos + Retenciones (623) RD$", min_value=0.0, value=150000.0, step=10000.0)
+    ing_anual = a1.number_input("Ingresos Brutos Anuales RD$", min_value=0.0, value=0.0, step=50000.0)
+    gast_anual = a2.number_input("Costos y Gastos Deducibles RD$", min_value=0.0, value=0.0, step=50000.0)
+    cred_anual = a3.number_input("Anticipos + Retenciones (623) RD$", min_value=0.0, value=0.0, step=10000.0)
 
     if regimen.startswith("IR-2"):
         b1, b2 = st.columns(2)
-        ajustes = b1.number_input("Ajustes Fiscales Positivos (Gastos no deducibles)", min_value=0.0, value=85000.0, step=5000.0)
-        activos = b2.number_input("Activos Netos Imponibles (1%)", min_value=0.0, value=1200000.0, step=50000.0)
+        ajustes = b1.number_input("Ajustes Fiscales Positivos (Gastos no deducibles)", min_value=0.0, value=0.0, step=5000.0)
+        activos = b2.number_input("Activos Netos Imponibles (1%)", min_value=0.0, value=0.0, step=50000.0)
         res_anual = calcular_ir2_sociedades(ing_anual, gast_anual, ajustes, activos, cred_anual, 0.0)
     elif regimen.startswith("IR-1"):
         res_anual = calcular_ir1_anual(ing_anual, gast_anual, cred_anual, 0.0)
@@ -1434,7 +1359,8 @@ with tab_anual:
     st.divider()
     st.markdown("### Exportación Consolidada del Período")
     e1, e2 = st.columns(2)
-    xlsx_data = exportar_excel_consolidado(rnc_empresa, periodo, datos["606"], datos["607"], datos["608"], datos["609"], it1, ir17, ir3)
-    pdf_data = exportar_pdf_resumen(rnc_empresa, periodo, it1, ir17, ir3)
-    e1.download_button("📊 Descargar Libro Excel Consolidado (.XLSX)", xlsx_data, f"DGII_Consolidado_{rnc_empresa}_{periodo}.xlsx", use_container_width=True)
-    e2.download_button("📄 Descargar Resumen Declaraciones (.PDF)", pdf_data, f"DGII_Resumen_{rnc_empresa}_{periodo}.pdf", use_container_width=True)
+    xlsx_data = exportar_excel_consolidado(rnc_limpio_export, periodo, datos["606"], datos["607"], datos["608"], datos["609"], it1, ir17, ir3)
+    pdf_data = exportar_pdf_resumen(rnc_limpio_export, periodo, it1, ir17, ir3)
+    e1.download_button("📊 Descargar Libro Excel Consolidado (.XLSX)", xlsx_data, f"DGII_Consolidado_{rnc_limpio_export}_{periodo}.xlsx", use_container_width=True)
+    e2.download_button("📄 Descargar Resumen Declaraciones (.PDF)", pdf_data, f"DGII_Resumen_{rnc_limpio_export}_{periodo}.pdf", use_container_width=True)
+# === FIN DEL ARCHIVO dgii_singlefile_online.py ===
