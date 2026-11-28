@@ -1304,4 +1304,137 @@ with tab_scan:
 
 with tab_fmt:
     col_d1, col_d2, col_d3, col_d4 = st.columns(4)
-    col_d1.download_button("⬇ TXT 606 (Compras)", generar_txt_606(rnc_empresa, periodo, datos["606"]), f"DGII_F_606_{rnc_empresa
+    col_d1.download_button("⬇ TXT 606 (Compras)", generar_txt_606(rnc_empresa, periodo, datos["606"]), f"DGII_F_606_{rnc_empresa}_{periodo}.txt")
+    col_d2.download_button("⬇ TXT 607 (Ventas)", generar_txt_607(rnc_empresa, periodo, datos["607"]), f"DGII_F_607_{rnc_empresa}_{periodo}.txt")
+    col_d3.download_button("⬇ TXT 608 (Anulados)", generar_txt_608(rnc_empresa, periodo, datos["608"]), f"DGII_F_608_{rnc_empresa}_{periodo}.txt")
+    col_d4.download_button("⬇ TXT 609 (Exterior)", generar_txt_609(rnc_empresa, periodo, datos["609"]), f"DGII_F_609_{rnc_empresa}_{periodo}.txt")
+
+    for fmt in ["606", "607", "608", "609"]:
+        st.markdown(f"### Formato {fmt} ({len(datos[fmt])} registros)")
+        cols_std = [
+            "rnc_cedula", "razon_social", "ncf", "fecha_comprobante",
+            "tipo_bienes_servicios", "monto_servicios", "monto_bienes",
+            "total_facturado", "itbis_facturado", "itbis_retenido",
+            "tipo_retencion_isr", "monto_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo"
+        ]
+        df_fmt = pd.DataFrame(datos[fmt]) if datos[fmt] else pd.DataFrame(columns=cols_std)
+        for c in cols_std:
+            if c not in df_fmt.columns:
+                df_fmt[c] = "" if c in {"rnc_cedula", "razon_social", "ncf", "fecha_comprobante", "tipo_bienes_servicios", "tipo_retencion_isr", "forma_pago", "tipo_anulacion", "origen_archivo"} else 0.0
+        df_view = df_fmt[cols_std].copy()
+        df_view["auditoria"] = [
+            "✔ OK" if not r.get("errores") else "⚠ " + "; ".join(r.get("errores", []))
+            for r in datos[fmt]
+        ] if datos[fmt] else []
+
+        edited = st.data_editor(df_view, num_rows="dynamic", use_container_width=True, key=f"editor_{fmt}")
+        if st.button(f"💾 Guardar y Sincronizar Formato {fmt}", key=f"save_{fmt}"):
+            nuevos = []
+            for _, row in edited.iterrows():
+                if not str(row.get("ncf") or "").strip():
+                    continue
+                item = {
+                    "formato": fmt,
+                    "rnc_cedula": str(row.get("rnc_cedula") or ""),
+                    "razon_social": str(row.get("razon_social") or ""),
+                    "ncf": str(row.get("ncf") or "").upper(),
+                    "fecha_comprobante": str(row.get("fecha_comprobante") or ""),
+                    "tipo_bienes_servicios": str(row.get("tipo_bienes_servicios") or "02"),
+                    "monto_servicios": float(row.get("monto_servicios") or 0),
+                    "monto_bienes": float(row.get("monto_bienes") or 0),
+                    "total_facturado": float(row.get("total_facturado") or 0),
+                    "itbis_facturado": float(row.get("itbis_facturado") or 0),
+                    "itbis_retenido": float(row.get("itbis_retenido") or 0),
+                    "tipo_retencion_isr": str(row.get("tipo_retencion_isr") or ""),
+                    "monto_retencion_isr": float(row.get("monto_retencion_isr") or 0),
+                    "forma_pago": str(row.get("forma_pago") or "02"),
+                    "tipo_anulacion": str(row.get("tipo_anulacion") or "04"),
+                    "origen_archivo": str(row.get("origen_archivo") or "Editor"),
+                }
+                if fmt == "606":
+                    item["errores"] = auditar_registro_606(item, periodo)
+                else:
+                    ok, _ = validar_ncf(item["ncf"])
+                    item["errores"] = [] if ok else [f"NCF inválido: {item['ncf']}"]
+                nuevos.append(item)
+            reemplazar_registros_formato(periodo, fmt, nuevos)
+            st.success(f"Formato {fmt} guardado y sincronizado.")
+            st.rerun()
+
+with tab_it1:
+    st.subheader("Declaración Jurada Mensual de ITBIS (IT-1 y Anexo A)")
+    c1, c2, c3, c4 = st.columns(4)
+    saldo_ant = c1.number_input("Saldo a Favor Anterior RD$", min_value=0.0, value=0.0, step=500.0)
+    dga_itbis = c2.number_input("ITBIS Importaciones (DGA) RD$", min_value=0.0, value=0.0, step=500.0)
+    ret_tarj = c3.number_input("Retención Tarjetas 2% RD$", min_value=0.0, value=0.0, step=100.0)
+    meses_atraso = c4.number_input("Meses de atraso (Mora 3%)", min_value=0, value=0, step=1)
+
+    it1 = calcular_it1(datos["606"], datos["607"], saldo_ant, dga_itbis, ret_tarj, int(meses_atraso))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("ITBIS Cobrado (Débito)", f"RD$ {it1['casillas_it1']['total_itbis_cobrado_debito']:,.2f}")
+    m2.metric("ITBIS Deducible (Crédito)", f"RD$ {it1['casillas_it1']['total_itbis_deducible']:,.2f}")
+    m3.metric("Total General a Pagar IT-1", f"RD$ {it1['casillas_it1']['total_general_a_pagar']:,.2f}")
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.markdown("**Anexo A — Operaciones**")
+        st.dataframe(pd.DataFrame(it1["anexo_a"].items(), columns=["Concepto", "Valor"]), use_container_width=True, hide_index=True)
+    with col_b:
+        st.markdown("**Casillas IT-1 Principal**")
+        st.dataframe(pd.DataFrame(it1["casillas_it1"].items(), columns=["Casilla", "Monto RD$"]), use_container_width=True, hide_index=True)
+
+with tab_ir17:
+    st.subheader("IR-17 — Otras Retenciones y Retribuciones Complementarias (Ley 30-26)")
+    c1, c2 = st.columns(2)
+    base_retrib = c1.number_input("Base Retribuciones Complementarias (27%) RD$", min_value=0.0, value=0.0, step=1000.0)
+    div_pag = c2.number_input("Dividendos Pagados en el País (10%) RD$", min_value=0.0, value=0.0, step=1000.0)
+
+    ir17 = calcular_ir17(datos["606"], datos["609"], base_retrib, div_pag)
+    st.metric("Total a Pagar IR-17 (Vence día 10)", f"RD$ {ir17['total_a_pagar_ir17']:,.2f}")
+    st.dataframe(pd.DataFrame(ir17.items(), columns=["Renglón IR-17", "Monto RD$"]), use_container_width=True, hide_index=True)
+
+with tab_ir3:
+    st.subheader("IR-3 — Retenciones de Asalariados (Escala 2026 + TSS)")
+    cols_nom = ["cedula", "nombre", "salario_bruto", "otros_ingresos_gravables"]
+    df_nom = pd.DataFrame(nomina_actual)[cols_nom] if nomina_actual else pd.DataFrame(columns=cols_nom)
+    ed_nom = st.data_editor(df_nom, num_rows="dynamic", use_container_width=True, key="editor_nomina")
+    if st.button("💾 Guardar Nómina"):
+        guardar_nomina(ed_nom.to_dict("records"))
+        st.success("Nómina guardada.")
+        st.rerun()
+
+    ir3 = calcular_ir3_nomina(ed_nom.to_dict("records"))
+    n1, n2, n3 = st.columns(3)
+    n1.metric("Nómina Bruta", f"RD$ {ir3['resumen']['nomina_bruta']:,.2f}")
+    n2.metric("Total TSS Empleado (5.91%)", f"RD$ {ir3['resumen']['total_tss_empleado']:,.2f}")
+    n3.metric("Total ISR a Pagar IR-3", f"RD$ {ir3['resumen']['total_isr_a_pagar_ir3']:,.2f}")
+    st.dataframe(pd.DataFrame(ir3["detalle"]), use_container_width=True, hide_index=True)
+
+with tab_anual:
+    st.subheader("Declaraciones Juradas Anuales (IR-1 / IR-2 / RST) y Reportes Consolidados")
+    regimen = st.selectbox("Selecciona Declaración Anual", ["IR-2 (Sociedades 27% / 30%)", "IR-1 (Persona Física Escala 2026)", "RST (Régimen Simplificado)"])
+    a1, a2, a3 = st.columns(3)
+    ing_anual = a1.number_input("Ingresos Brutos Anuales RD$", min_value=0.0, value=4800000.0, step=50000.0)
+    gast_anual = a2.number_input("Costos y Gastos Deducibles RD$", min_value=0.0, value=3100000.0, step=50000.0)
+    cred_anual = a3.number_input("Anticipos + Retenciones (623) RD$", min_value=0.0, value=150000.0, step=10000.0)
+
+    if regimen.startswith("IR-2"):
+        b1, b2 = st.columns(2)
+        ajustes = b1.number_input("Ajustes Fiscales Positivos (Gastos no deducibles)", min_value=0.0, value=85000.0, step=5000.0)
+        activos = b2.number_input("Activos Netos Imponibles (1%)", min_value=0.0, value=1200000.0, step=50000.0)
+        res_anual = calcular_ir2_sociedades(ing_anual, gast_anual, ajustes, activos, cred_anual, 0.0)
+    elif regimen.startswith("IR-1"):
+        res_anual = calcular_ir1_anual(ing_anual, gast_anual, cred_anual, 0.0)
+    else:
+        mod_rst = st.selectbox("Modalidad RST", ["INGRESOS_SERVICIOS", "INGRESOS_COMERCIO", "COMPRAS"])
+        res_anual = calcular_rst(ing_anual, gast_anual, mod_rst)
+
+    st.dataframe(pd.DataFrame(res_anual.items(), columns=["Concepto", "Valor"]), use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.markdown("### Exportación Consolidada del Período")
+    e1, e2 = st.columns(2)
+    xlsx_data = exportar_excel_consolidado(rnc_empresa, periodo, datos["606"], datos["607"], datos["608"], datos["609"], it1, ir17, ir3)
+    pdf_data = exportar_pdf_resumen(rnc_empresa, periodo, it1, ir17, ir3)
+    e1.download_button("📊 Descargar Libro Excel Consolidado (.XLSX)", xlsx_data, f"DGII_Consolidado_{rnc_empresa}_{periodo}.xlsx", use_container_width=True)
+    e2.download_button("📄 Descargar Resumen Declaraciones (.PDF)", pdf_data, f"DGII_Resumen_{rnc_empresa}_{periodo}.pdf", use_container_width=True)
