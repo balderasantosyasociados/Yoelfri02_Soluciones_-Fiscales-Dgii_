@@ -1,4 +1,4 @@
-streamlit=ñ
+streamlit
 pandas
 openpyx
 python-docx
